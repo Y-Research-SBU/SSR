@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import string
 from typing import Iterable
@@ -9,6 +10,7 @@ from typing import Iterable
 from pylate.models.colbert import ColBERT
 from pylate.models.Dense import Dense
 from sentence_transformers.models import Transformer
+from sentence_transformers.util import load_file_path
 from torch import nn
 
 from .sparse_autoencoder import SparseAutoencoder
@@ -31,7 +33,22 @@ class SSR(ColBERT):
         sae_kwargs = sae_kwargs or {}
         embedding_size = kwargs.pop("embedding_size", None)
 
+        checkpoint_modules = None
         if modules is None and model_name_or_path is not None:
+            manifest = load_file_path(
+                model_name_or_path, filename="modules.json",
+                token=kwargs.get("token"), cache_folder=kwargs.get("cache_folder"),
+                revision=kwargs.get("revision"),
+                local_files_only=kwargs.get("local_files_only", False),
+            )
+            if manifest:
+                with open(manifest) as f:
+                    checkpoint_modules = json.load(f)
+        has_sae = any(
+            item.get("type", "").endswith(".SparseAutoencoder")
+            for item in (checkpoint_modules or [])
+        )
+        if modules is None and model_name_or_path is not None and not has_sae:
             transformer = Transformer(model_name_or_path)
             hidden_size = transformer.get_word_embedding_dimension()
             sae = SparseAutoencoder(in_features=hidden_size, **sae_kwargs)
@@ -122,6 +139,38 @@ class SSR(ColBERT):
             skiplist_words=kwargs.get("skiplist_words"),
             device=kwargs.get("device"),
         )
+
+    def _load_sbert_model(self, model_name_or_path, *args, **kwargs):
+        modules, module_kwargs = super(ColBERT, self)._load_sbert_model(
+            model_name_or_path, *args, **kwargs
+        )
+        config_path = load_file_path(
+            model_name_or_path,
+            filename="config_sentence_transformers.json",
+            token=kwargs.get("token", args[0] if args else None),
+            cache_folder=kwargs.get("cache_folder", args[1] if len(args) > 1 else None),
+            revision=kwargs.get("revision"),
+            local_files_only=kwargs.get("local_files_only", False),
+        )
+        if config_path:
+            with open(config_path) as f:
+                self._model_config = json.load(f)
+            for key in ("query_prefix", "document_prefix", "query_length",
+                        "document_length", "do_query_expansion",
+                        "attend_to_expansion_tokens", "skiplist_words"):
+                if key in self._model_config:
+                    setattr(self, key, self._model_config[key])
+        if not isinstance(list(modules.values())[-1], SparseAutoencoder):
+            raise TypeError("SSR checkpoint must end with a SparseAutoencoder.")
+        return modules, module_kwargs
+
+    def tokenize(self, texts, is_query=True, pad=False, task=None):
+        features = super().tokenize(texts, is_query=is_query, pad=pad, task=task)
+        if is_query and self.do_query_expansion:
+            features["sae_token_mask"] = features["attention_mask"].new_ones(
+                features["attention_mask"].shape
+            )
+        return features
 
     @property
     def sae_module(self) -> SparseAutoencoder:

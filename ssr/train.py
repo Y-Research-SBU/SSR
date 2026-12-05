@@ -26,6 +26,36 @@ from ssr.wandb_utils import WandbConfigCallback, log_wandb_metric
 logger = logging.getLogger(__name__)
 
 
+from sentence_transformers.sampler import DefaultBatchSampler
+
+
+class QueryGroupedBatchSampler(DefaultBatchSampler):
+    """Shuffle query groups while keeping their hard negatives together."""
+
+    def __init__(self, dataset, **kwargs):
+        super().__init__(dataset, **kwargs)
+        groups = {}
+        for index, query in enumerate(dataset["query"]):
+            groups.setdefault(query, []).append(index)
+        self.groups = list(groups.values())
+
+    def __iter__(self):
+        import random
+
+        groups = self.groups.copy()
+        random.Random(self.seed + self.epoch).shuffle(groups)
+        batch = []
+        for group in groups:
+            for index in group:
+                batch.append(index)
+                if len(batch) == self.batch_size:
+                    yield batch
+                    batch = []
+        if batch and not self.drop_last:
+            yield batch
+
+
+
 class TopKAnnealingCallback(TrainerCallback):
     """K-annealing callback adapted from CSRv2/text/CSR_training.py."""
 
@@ -179,7 +209,7 @@ def parse_args() -> argparse.Namespace:
         "--negative-rank",
         type=int,
         default=0,
-        help="Which hard negative index to use (0=hardest).",
+        help="Starting hard negative rank; use up to 32 negatives per query.",
     )
     parser.add_argument(
         "--max-train-samples",
@@ -454,6 +484,8 @@ def main(args: argparse.Namespace) -> None:
         bf16=args.bf16,
         run_name=args.run_name,
         learning_rate=args.learning_rate,
+        warmup_steps=20000,
+        batch_sampler=QueryGroupedBatchSampler if sample_format == "triplet" else "batch_sampler",
         seed=args.seed,
         logging_steps=args.logging_steps,
         eval_strategy="steps",

@@ -124,6 +124,8 @@ def compute_sae_loss_components(
     reconstruction = zero
     if need_recon:
         reconstruction = criterion(x, sae_aux["recons_k"])
+        if sae_aux.get("recons_4k") is not None:
+            reconstruction = reconstruction + 0.125 * criterion(x, sae_aux["recons_4k"])
 
     auxk = zero
     if need_auxk and sae_aux["recons_aux"] is not None:
@@ -243,6 +245,16 @@ def _compute_maxsim_loss(
     contrastive_labels = torch.arange(batch_size, device=embeddings[0].device) * n_docs
     if gather_across_devices:
         contrastive_labels = contrastive_labels + get_rank() * batch_size * n_docs
+
+    positive_ids = sentence_features[1]["input_ids"]
+    if gather_across_devices:
+        positive_ids = torch.cat(all_gather(positive_ids))
+    local_ids = sentence_features[1]["input_ids"]
+    same_positive = (local_ids[:, None, :] == positive_ids[None, :, :]).all(dim=-1)
+    duplicate_mask = torch.zeros_like(scores, dtype=torch.bool)
+    duplicate_mask[:, ::n_docs] = same_positive
+    duplicate_mask.scatter_(1, contrastive_labels[:, None], False)
+    scores = scores.masked_fill(duplicate_mask, float("-inf"))
 
     contrastive_loss = F.cross_entropy(
         input=scores / temperature,

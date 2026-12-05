@@ -151,12 +151,14 @@ class ExactSparseMaxSimRetriever:
         *,
         queries: Sequence[SparseTokenEmbeddings],
         index,
+        latent_remap: np.ndarray,
         corpus_ids: Sequence[str],
         top_k: int,
         score_device: str = "cpu",
         show_progress: bool = True,
     ) -> List[List[Tuple[str, float]]]:
         """Score queries against a pre-built global E2E inverted index (no corpus re-encode)."""
+        queries = [remap_sparse_embeddings(q, latent_remap) for q in queries]
         cfg = self.config
         n_queries = len(queries)
         force_cpu = (

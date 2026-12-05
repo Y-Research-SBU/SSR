@@ -213,7 +213,7 @@ class SparseAutoencoder(Module):
 
     def forward(self, features: dict[str, Tensor]) -> dict[str, Tensor]:
         token_embeddings = features["token_embeddings"]
-        attention_mask = features.get("attention_mask")
+        attention_mask = features.get("sae_token_mask", features.get("attention_mask"))
         input_ids = features.get("input_ids")
 
         batch_size, seq_len, hidden = token_embeddings.shape
@@ -252,7 +252,7 @@ class SparseAutoencoder(Module):
             features["sae_aux"] = None
             return features
 
-        sae_out = self.sae(active, topk=self.topk, topk_4x=4 * self.topk)
+        sae_out = self.sae(active, topk=self.topk, topk_4x=min(4 * self.topk, self.n_latents))
 
         latents_k = sae_out["latents_k"].to(dtype=flat.dtype)
         sparse_flat = flat.new_zeros(batch_size * seq_len, self.n_latents)

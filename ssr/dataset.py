@@ -228,20 +228,19 @@ def _iter_triplet_rows(
             continue
 
         positive_text = _doc_text(positives[0], corpus)
-        rank = min(negative_rank, len(negatives) - 1)
-        negative_text = _doc_text(negatives[rank], corpus)
-        if not positive_text or not negative_text:
-            continue
-
-        yield {
-            "qid": qid,
-            "query": query,
-            "positive": positive_text,
-            "negative": negative_text,
-        }
-        count += 1
-        if max_samples is not None and count >= max_samples:
-            return
+        for negative in negatives[negative_rank:negative_rank + 32]:
+            negative_text = _doc_text(negative, corpus)
+            if not positive_text or not negative_text:
+                continue
+            yield {
+                "qid": qid,
+                "query": query,
+                "positive": positive_text,
+                "negative": negative_text,
+            }
+            count += 1
+            if max_samples is not None and count >= max_samples:
+                return
 
 
 def _load_split_dataset(
@@ -348,5 +347,12 @@ def load_msmarco_hard_negatives(
     if validation_split <= 0 or len(dataset) < 2:
         return dataset, None
 
-    split = dataset.train_test_split(test_size=validation_split, seed=seed)
-    return split["train"], split["test"]
+    queries = Dataset.from_dict({"query": list(dict.fromkeys(dataset["query"]))})
+    if len(queries) < 2:
+        return dataset, None
+    split = queries.train_test_split(test_size=validation_split, seed=seed)
+    validation_queries = set(split["test"]["query"])
+    return (
+        dataset.filter(lambda row: row["query"] not in validation_queries),
+        dataset.filter(lambda row: row["query"] in validation_queries),
+    )

@@ -54,6 +54,10 @@ def resolve_per_slug_index_cache_dir(base: Path, slug: str, *, multi_dataset: bo
 
 
 def load_ssr(model_path: Path, device: str) -> SSR:
+    with open(model_path / "modules.json") as f:
+        modules = json.load(f)
+    if not any(m.get("type", "").endswith(".SparseAutoencoder") for m in modules):
+        raise ValueError(f"SSR checkpoint has no saved SparseAutoencoder: {model_path}")
     model = SSR(model_name_or_path=str(model_path), device=device)
     model.eval()
     return model
@@ -340,7 +344,7 @@ def evaluate_split_e2e(
             f"(expected global_index_v2_bs{block_size}_{latent_reorder}/doc_id_map.json). "
             "Run with --task index first."
         )
-    index, _latent_remap, stats, id_map = loaded
+    index, latent_remap, stats, id_map = loaded
     corpus_ids = id_map.external_ids
     if len(corpus_ids) != len(split.corpus_ids):
         logger.warning(
@@ -366,6 +370,7 @@ def evaluate_split_e2e(
     ranked = retriever.retrieve_from_e2e_index(
         queries=queries_sparse,
         index=index,
+        latent_remap=latent_remap,
         corpus_ids=corpus_ids,
         top_k=top_k,
         score_device=score_device,
