@@ -10,7 +10,7 @@ import torch
 
 from .gpu_hot_latent_cache import ensure_gpu_hot_cache
 from .index_accumulate_fast import (
-    _accumulate_stamp_qt_only,
+    _token_dots_for_work,
     _bump_generation,
     _get_stamp_state,
     build_maxsim_work_from_plan,
@@ -58,9 +58,9 @@ if _CUDA_STAMP_OK:
         if qt_gen[flat_idx] != generation:
             qt_gen[flat_idx] = generation
             qt_scores[flat_idx] = contrib
-            doc_total[doc_d] += contrib
+            numba_cuda.atomic.add(doc_total, doc_d, contrib)
         elif contrib > qt_scores[flat_idx]:
-            doc_total[doc_d] += contrib - qt_scores[flat_idx]
+            numba_cuda.atomic.add(doc_total, doc_d, contrib - qt_scores[flat_idx])
             qt_scores[flat_idx] = contrib
 
     @numba_cuda.jit(device=True)
@@ -260,6 +260,31 @@ def accumulate_maxsim_gpu_stamp_from_plan(
     gpu_doc = index._gpu_compact_doc_idx
     gpu_val = index._gpu_compact_values
 
+    token_docs, token_vals, lengths = [], [], []
+    for qt in range(n_qt):
+        keys, products = [], []
+        for wi in range(work_qt_offsets[qt], work_qt_offsets[qt + 1]):
+            si = int(work_seg[wi])
+            s, e = int(seg_start[si]), int(seg_end[si])
+            keys.append((gpu_doc[s:e].long() << 32)
+                        | index._gpu_compact_token_idx[s:e].long())
+            products.append(gpu_val[s:e] * float(work_vq[wi]))
+        if keys:
+            docs, dots = _sum_token_products_gpu(torch.cat(keys), torch.cat(products))
+        else:
+            docs = torch.empty(0, dtype=torch.int64, device=torch_device)
+            dots = torch.empty(0, dtype=torch.float32, device=torch_device)
+        token_docs.append(docs)
+        token_vals.append(dots)
+        lengths.append(docs.numel())
+    gpu_doc = torch.cat(token_docs).int()
+    gpu_val = torch.cat(token_vals)
+    boundaries = np.r_[0, np.cumsum(lengths, dtype=np.int64)]
+    seg_start, seg_end = boundaries[:-1], boundaries[1:]
+    work_qt_offsets = np.arange(n_qt + 1, dtype=np.int64)
+    work_seg = np.arange(n_qt, dtype=np.int32)
+    work_vq = np.ones(n_qt, dtype=np.float32)
+
     from numba import cuda as numba_cuda
 
     qt_flat = qt_scores.view(-1)
@@ -376,6 +401,26 @@ def finalize_topk_from_doc_total_gpu(
     return pick_np[order].astype(np.int64, copy=False), vals_np[order]
 
 
+def _sum_token_products_gpu(keys, products):
+    """Sum by packed (document, token) key before reducing by document."""
+    tokens, inverse = torch.unique(keys, sorted=True, return_inverse=True)
+    dots = torch.zeros(tokens.numel(), dtype=torch.float32, device=products.device)
+    dots.scatter_add_(0, inverse, products)
+    return tokens >> 32, dots
+
+
+def _cold_token_dots(scan, work, cold, device, mapping=None):
+    # Preserve token identity across the CPU/GPU boundary; document maxima cannot be merged.
+    result = []
+    for qt in range(len(cold[2]) - 1):
+        keys, dots = _token_dots_for_work(
+            scan.doc_idx, scan.token_idx, scan.values, work[0], work[1],
+            cold[3], cold[4], cold[2][qt], cold[2][qt + 1], mapping,
+        )
+        result.append((torch.from_numpy(keys).to(device), torch.from_numpy(dots).to(device)))
+    return result
+
+
 def _scatter_hot_work_batched(
     qt_scores: torch.Tensor,
     cache,
@@ -384,6 +429,7 @@ def _scatter_hot_work_batched(
     work_seg: np.ndarray,
     work_qt_item: np.ndarray,
     work_vq: np.ndarray,
+    cold_token_dots=None,
 ) -> int:
     """Batched hot scatter: one ``scatter_reduce`` per query token (avoids Python per-item loop)."""
     n_items = int(work_seg.shape[0])
@@ -405,13 +451,19 @@ def _scatter_hot_work_batched(
         g1 = int(cache.gpu_row_end[li])
         if g1 <= g0:
             continue
-        per_qt_docs[qt].append(cache.gpu_doc_idx[g0:g1])
+        per_qt_docs[qt].append((cache.gpu_doc_idx[g0:g1].long() << 32)
+                               | cache.gpu_token_idx[g0:g1].long())
         per_qt_vals[qt].append(cache.gpu_values[g0:g1].mul(vq))
     for qt in range(n_qt):
+        if cold_token_dots is not None:
+            keys, dots = cold_token_dots[qt]
+            per_qt_docs[qt].append(keys)
+            per_qt_vals[qt].append(dots)
         if not per_qt_docs[qt]:
             continue
         docs = torch.cat(per_qt_docs[qt]).to(dtype=torch.int64)
         vals = torch.cat(per_qt_vals[qt])
+        docs, vals = _sum_token_products_gpu(docs, vals)
         qt_scores[qt].scatter_reduce_(
             0, docs, vals, reduce="amax", include_self=True
         )
@@ -465,6 +517,10 @@ def accumulate_maxsim_hybrid_from_plan(
         seg_compact_row,
     ) = work
 
+    cold = filter_cold_work(work, cache.is_hot_row)
+    n_cold = int(cold[3].shape[0])
+    cold_dots = _cold_token_dots(scan, work, cold, torch_device)
+
     n_hot_items = _scatter_hot_work_batched(
         qt_scores,
         cache,
@@ -472,50 +528,10 @@ def accumulate_maxsim_hybrid_from_plan(
         work_seg=work_seg,
         work_qt_item=work_qt_item,
         work_vq=work_vq,
+        cold_token_dots=cold_dots,
     )
 
-    cold = filter_cold_work(work, cache.is_hot_row)
-    cold_qt_offsets, cold_seg, cold_vq = cold[2], cold[3], cold[4]
-    n_cold = int(cold_seg.shape[0])
-
-    if n_cold > 0:
-        from .index_accumulate_fast import (
-            _NUMBA_OK,
-            _accumulate_stamp_qt_only,
-            _bump_generation,
-            _get_stamp_state,
-            _sum_qt_stamp_to_doc_total,
-        )
-
-        if not _NUMBA_OK:
-            raise RuntimeError("hybrid cold path requires numba")
-        qt_scores_cpu, qt_gen_cold, _buf, generation_c = _get_stamp_state(n_qt, n_docs)
-        generation_c = _bump_generation(qt_gen_cold, generation_c)
-        doc_cold = np.zeros(n_docs, dtype=np.float32)
-        _accumulate_stamp_qt_only(
-            qt_scores_cpu,
-            qt_gen_cold,
-            scan.doc_idx,
-            scan.values,
-            seg_start,
-            seg_end,
-            cold_qt_offsets,
-            cold_seg,
-            cold_vq,
-            generation_c,
-        )
-        _sum_qt_stamp_to_doc_total(
-            qt_scores_cpu, qt_gen_cold, doc_cold, generation_c
-        )
-        doc_total.copy_(
-            torch.from_numpy(doc_cold).to(
-                device=torch_device, dtype=torch.float32, non_blocking=True
-            )
-        )
-
-    if n_hot_items > 0:
-        hot_total = qt_scores.sum(dim=0, dtype=torch.float32)
-        doc_total.add_(hot_total)
+    doc_total.copy_(qt_scores.sum(dim=0, dtype=torch.float32))
 
     tag = (
         f"hybrid-hot{cache.n_hot_rows}-items{n_hot_items}"
@@ -550,6 +566,7 @@ def _scatter_hot_work_batched_pool(
     work_seg: np.ndarray,
     work_qt_item: np.ndarray,
     work_vq: np.ndarray,
+    cold_token_dots=None,
 ) -> int:
     """Pool hot path: GPU cached postings → pool slots (one scatter per query token)."""
     n_items = int(work_seg.shape[0])
@@ -582,13 +599,18 @@ def _scatter_hot_work_batched_pool(
             continue
         slots = slots[keep]
         vals = seg_vals[keep].mul(vq)
-        per_qt_slots[qt].append(slots)
+        per_qt_slots[qt].append((slots << 32) | cache.gpu_token_idx[g0:g1][keep].long())
         per_qt_vals[qt].append(vals)
     for qt in range(n_qt):
+        if cold_token_dots is not None:
+            keys, dots = cold_token_dots[qt]
+            per_qt_slots[qt].append(keys)
+            per_qt_vals[qt].append(dots)
         if not per_qt_slots[qt]:
             continue
         slots = torch.cat(per_qt_slots[qt])
         vals = torch.cat(per_qt_vals[qt])
+        slots, vals = _sum_token_products_gpu(slots, vals)
         qt_scores[qt].scatter_reduce_(
             0, slots, vals, reduce="amax", include_self=True
         )
@@ -666,6 +688,10 @@ def accumulate_maxsim_gpu_pool_hybrid_from_plan(
     doc_to_slot_gpu = _upload_doc_to_slot_gpu(
         doc_to_slot, n_docs=n_docs, device=torch_device
     )
+    cold = filter_cold_work(work, cache.is_hot_row)
+    n_cold = int(cold[3].shape[0])
+    cold_dots = _cold_token_dots(scan, work, cold, torch_device, doc_to_slot)
+
     n_hot_items = _scatter_hot_work_batched_pool(
         qt_scores,
         cache,
@@ -674,50 +700,10 @@ def accumulate_maxsim_gpu_pool_hybrid_from_plan(
         work_seg=work_seg,
         work_qt_item=work_qt_item,
         work_vq=work_vq,
+        cold_token_dots=cold_dots,
     )
 
-    cold = filter_cold_work(work, cache.is_hot_row)
-    cold_qt_offsets, cold_seg, cold_vq = cold[2], cold[3], cold[4]
-    n_cold = int(cold_seg.shape[0])
-
-    if n_cold > 0:
-        from .index_accumulate_fast import (
-            _NUMBA_OK,
-            _accumulate_stamp_qt_cand_merge,
-            _bump_generation,
-            _get_pool_stamp_state,
-            _sum_qt_stamp_to_pool_total,
-        )
-
-        if not _NUMBA_OK:
-            return None
-        qt_scores_cpu, qt_gen, _gen = _get_pool_stamp_state(n_qt, n_pool)
-        generation = _bump_generation(qt_gen, 0)
-        doc_cold = np.zeros(n_pool, dtype=np.float32)
-        cand_sorted = np.sort(pool_candidate_doc_ids.astype(np.int32, copy=False))
-        _accumulate_stamp_qt_cand_merge(
-            qt_scores_cpu,
-            qt_gen,
-            scan.doc_idx,
-            cold_vals,
-            doc_to_slot,
-            cand_sorted,
-            seg_start,
-            seg_end,
-            cold_qt_offsets,
-            cold_seg,
-            cold_vq,
-            generation,
-        )
-        _sum_qt_stamp_to_pool_total(qt_scores_cpu, qt_gen, doc_cold, generation)
-        doc_total_gpu.add_(
-            torch.from_numpy(doc_cold).to(
-                device=torch_device, dtype=torch.float32, non_blocking=True
-            )
-        )
-
-    if n_hot_items > 0:
-        doc_total_gpu.add_(qt_scores.sum(dim=0, dtype=torch.float32))
+    doc_total_gpu.copy_(qt_scores.sum(dim=0, dtype=torch.float32))
 
     tag = (
         f"gpu-pool-hot{cache.n_hot_rows}-items{n_hot_items}"

@@ -456,7 +456,8 @@ def _accumulate_maxsim_vectorized(
     values = compact.values
     n_qt = int(per_qt.shape[0])
     n_docs = int(index.n_docs)
-    _accumulate_segment_chunk(segments, doc_idx, values, n_qt, n_docs, out=per_qt)
+    _accumulate_segment_chunk(segments, doc_idx, values, n_qt, per_qt.shape[1],
+                              token_idx=compact.token_idx, doc_to_slot=doc_to_slot, out=per_qt)
 
 
 def _accumulate_segment_chunk(
@@ -466,26 +467,34 @@ def _accumulate_segment_chunk(
     n_qt: int,
     n_docs: int,
     *,
+    token_idx: np.ndarray,
+    doc_to_slot: np.ndarray | None = None,
     out: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Process a chunk of latent segments into a local per-qt max buffer."""
+    """Sum latent products per document token, then reduce document maxima."""
     local = out if out is not None else np.zeros((n_qt, n_docs), dtype=np.float32)
-    if out is None:
-        local.fill(0.0)
+    keys = [[] for _ in range(n_qt)]
+    products = [[] for _ in range(n_qt)]
     for q_entries, s, e in segments:
-        docs = doc_idx[s:e]
-        vals = values[s:e]
-        if docs.size == 0:
-            continue
-        out_docs, max_vals = segment_max_by_doc(docs, vals)
+        docs = doc_idx[s:e].astype(np.int64)
+        if doc_to_slot is not None:
+            docs = doc_to_slot[docs].astype(np.int64)
+        keep = docs >= 0
+        token_keys = (docs[keep] << 32) | token_idx[s:e][keep].astype(np.int64)
         for qt, v_q in q_entries:
-            if qt < 0 or qt >= n_qt:
-                continue
-            scaled = max_vals * np.float32(v_q)
-            if out_docs.size == 0:
-                continue
-            row = local[qt]
-            row[out_docs] = np.maximum(row[out_docs], scaled)
+            keys[qt].append(token_keys)
+            products[qt].append(values[s:e][keep] * np.float32(v_q))
+    for qt in range(n_qt):
+        if not keys[qt]:
+            continue
+        token_keys = np.concatenate(keys[qt])
+        dots = np.concatenate(products[qt])
+        if token_keys.size == 0:
+            continue
+        order = np.argsort(token_keys, kind="stable")
+        token_keys, dots = token_keys[order], dots[order]
+        starts = np.r_[0, np.flatnonzero(token_keys[1:] != token_keys[:-1]) + 1]
+        np.maximum.at(local[qt], token_keys[starts] >> 32, np.add.reduceat(dots, starts))
     return local
 
 
@@ -542,13 +551,16 @@ def _accumulate_maxsim_from_index(
         )
         return
 
+    token_dots = [{} for _ in range(query.n_tokens)]
     for block_id in plan.active_block_ids:
         q_latents = plan.entries_by_block[block_id]
         for latent, q_entries in q_latents.items():
             for qt, v_q in q_entries:
                 acc = per_query_token[qt]
-                for doc_id, _tok_id, val in scan.iter_latent_rows(int(latent)):
-                    contrib = v_q * val
+                for doc_id, tok_id, val in scan.iter_latent_rows(int(latent)):
+                    key = (doc_id, tok_id)
+                    contrib = token_dots[qt].get(key, 0.0) + v_q * val
+                    token_dots[qt][key] = contrib
                     prev = acc.get(doc_id)
                     if prev is None or contrib > prev:
                         acc[doc_id] = contrib
@@ -599,10 +611,14 @@ def _accumulate_maxsim_pruned(
     """Skip docs whose per-doc MaxSim upper bound cannot beat ``min_score`` / top-heap."""
     doc_latent_max = ensure_doc_latent_max(index)
 
+    token_dots = [{} for _ in range(query.n_tokens)]
     pruned: set[int] = set()
     doc_ub_cache: Dict[int, float] = {}
     doc_partial: Dict[int, float] = {}
-    latent_weights = query_latent_weight_sums(query)
+    latent_weights = {}
+    for block_id in plan.active_block_ids:
+        for latent, entries in plan.entries_by_block[block_id].items():
+            latent_weights[latent] = sum(value for _qt, value in entries)
     latent_slices = _latent_doc_max_slices(doc_latent_max, latent_weights)
     threshold = float(min_score)
     min_heap: List[Tuple[float, int]] = []
@@ -611,17 +627,10 @@ def _accumulate_maxsim_pruned(
 
     def _maybe_raise_threshold(doc_id: int, partial: float) -> None:
         nonlocal threshold
-        if not use_dynamic_threshold:
+        if not use_dynamic_threshold or len(doc_partial) < top_docs:
             return
-        if len(min_heap) < top_docs:
-            heapq.heappush(min_heap, (partial, doc_id))
-            if len(min_heap) >= top_docs:
-                threshold = max(min_score, float(min_heap[0][0]))
-            return
-        if partial <= min_heap[0][0]:
-            return
-        heapq.heapreplace(min_heap, (partial, doc_id))
-        threshold = max(min_score, float(min_heap[0][0]))
+        best = heapq.nlargest(top_docs, doc_partial.values())
+        threshold = max(min_score, float(best[-1]))
 
     for block_id in plan.active_block_ids:
         q_latents = plan.entries_by_block[block_id]
@@ -631,7 +640,7 @@ def _accumulate_maxsim_pruned(
                 continue
             for qt, v_q in q_entries:
                 acc = per_query_token[qt]
-                for doc_id, _tok_id, val in index.compact.iter_latent_rows(latent):
+                for doc_id, tok_id, val in index.compact.iter_latent_rows(latent):
                     if doc_id in pruned:
                         continue
                     if doc_id not in doc_ub_cache:
@@ -639,10 +648,12 @@ def _accumulate_maxsim_pruned(
                             doc_id, latent_weights, latent_slices
                         )
                         doc_ub_cache[doc_id] = ub
-                        if ub <= threshold:
+                        if ub + 1e-6 * max(1.0, abs(ub)) < threshold:
                             pruned.add(doc_id)
                             continue
-                    contrib = v_q * val
+                    key = (doc_id, tok_id)
+                    contrib = token_dots[qt].get(key, 0.0) + v_q * val
+                    token_dots[qt][key] = contrib
                     prev = acc.get(doc_id)
                     if prev is None or contrib > prev:
                         delta = contrib if prev is None else contrib - prev
@@ -667,14 +678,17 @@ def _maxsim_via_index_impl_unblocked(
     ]
     for qt in range(query.n_tokens):
         acc = per_query_token[qt]
+        token_dots = {}
         w_q = 1.0 if query_token_weights is None else float(query_token_weights[qt])
         for j in range(query.k):
             latent = int(query.indices[qt, j])
             if latent < 0:
                 break
             v_q = float(query.values[qt, j]) * w_q
-            for doc_id, _tok_id, val in index.compact.iter_latent_rows(latent):
-                contrib = v_q * val
+            for doc_id, tok_id, val in index.compact.iter_latent_rows(latent):
+                key = (doc_id, tok_id)
+                contrib = token_dots.get(key, 0.0) + v_q * val
+                token_dots[key] = contrib
                 prev = acc.get(doc_id)
                 if prev is None or contrib > prev:
                     acc[doc_id] = contrib
@@ -728,6 +742,8 @@ def _finalize_maxsim_from_qt_array(
         return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
     scores = total[doc_ids].astype(np.float32, copy=False)
     order = np.argsort(-scores, kind="stable")
+    if candidate_doc_ids is not None:
+        doc_ids = candidate_doc_ids[doc_ids].astype(np.int64, copy=False)
     return doc_ids[order], scores[order]
 
 
@@ -889,11 +905,14 @@ def _maxsim_via_index_impl(
             parallel_workers=index_parallel_workers,
             use_fast_accumulate=use_fast_accumulate,
             scan_postings=postings,
+            doc_to_slot=doc_to_slot,
+            pool_candidate_doc_ids=candidate_doc_ids,
         )
         return _finalize_maxsim_from_qt_array(
             per_qt,
             top_docs=top_docs,
             min_score=min_score,
+            candidate_doc_ids=candidate_doc_ids,
         )
 
     per_query_token: List[Dict[int, float]] = [

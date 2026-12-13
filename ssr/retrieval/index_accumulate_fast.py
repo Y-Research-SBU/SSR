@@ -21,6 +21,37 @@ try:
     _NUMBA_OK = True
 except ImportError:
     prange = range  # type: ignore[misc, assignment]
+    njit = lambda *a, **k: (lambda f: f)
+
+
+@njit(cache=True)
+def _add_token_segment(dots, doc_idx, token_idx, values, s, e, weight, mapping):
+    for p in range(s, e):
+        doc = int(doc_idx[p])
+        if mapping is not None:
+            doc = int(mapping[doc])
+        if doc >= 0:
+            key = (np.int64(doc) << 32) | np.int64(token_idx[p])
+            dots[key] = dots.get(key, np.float32(0)) + np.float32(weight) * values[p]
+
+
+@njit(cache=True)
+def _token_dots_for_work(doc_idx, token_idx, values, seg_start, seg_end,
+                         work_seg, work_vq, wb, we, mapping=None):
+    """Keep (document, token) identity until all latent products have been summed."""
+    dots = {np.int64(-1): np.float32(0)}
+    dots.clear()
+    for wi in range(wb, we):
+        si = int(work_seg[wi])
+        _add_token_segment(dots, doc_idx, token_idx, values,
+                           seg_start[si], seg_end[si], work_vq[wi], mapping)
+    keys = np.empty(len(dots), dtype=np.int64)
+    vals = np.empty(len(dots), dtype=np.float32)
+    i = 0
+    for key, value in dots.items():
+        keys[i], vals[i] = key, value
+        i += 1
+    return keys, vals
 
 
 def resolve_index_parallel_workers(requested: int) -> int:
@@ -192,6 +223,7 @@ if _NUMBA_OK:
         qt_scores: np.ndarray,
         qt_gen: np.ndarray,
         doc_idx: np.ndarray,
+        token_idx: np.ndarray,
         values: np.ndarray,
         doc_to_slot: np.ndarray,
         cand_docs_sorted: np.ndarray,
@@ -204,27 +236,13 @@ if _NUMBA_OK:
     ) -> None:
         n_qt = int(work_qt_offsets.shape[0]) - 1
         for qt in prange(n_qt):
-            row_s = qt_scores[qt]
-            row_g = qt_gen[qt]
-            wb = int(work_qt_offsets[qt])
-            we = int(work_qt_offsets[qt + 1])
-            for wi in range(wb, we):
-                si = int(work_seg[wi])
-                vq = float(work_vq[wi])
-                s = int(seg_start[si])
-                e = int(seg_end[si])
-                _update_stamp_qt_cand_merge_segment(
-                    row_s,
-                    row_g,
-                    doc_idx,
-                    values,
-                    doc_to_slot,
-                    cand_docs_sorted,
-                    s,
-                    e,
-                    vq,
-                    generation,
-                )
+            keys, dots = _token_dots_for_work(
+                doc_idx, token_idx, values, seg_start, seg_end, work_seg, work_vq,
+                work_qt_offsets[qt], work_qt_offsets[qt + 1], doc_to_slot,
+            )
+            for i in range(len(keys)):
+                _apply_contrib_qt_only(qt_scores[qt], qt_gen[qt],
+                                       keys[i] >> 32, dots[i], generation)
 
     @njit(parallel=True, cache=True, fastmath=True)
     def _sum_qt_stamp_to_doc_total(
@@ -248,6 +266,7 @@ if _NUMBA_OK:
         qt_scores_w: np.ndarray,
         qt_gen_w: np.ndarray,
         doc_idx: np.ndarray,
+        token_idx: np.ndarray,
         values: np.ndarray,
         seg_start: np.ndarray,
         seg_end: np.ndarray,
@@ -258,27 +277,20 @@ if _NUMBA_OK:
         n_workers: int,
     ) -> None:
         n_seg = int(seg_start.shape[0])
+        n_qt = int(qt_scores_w.shape[1])
         for w in prange(n_workers):
-            qt_scores = qt_scores_w[w]
-            qt_gen = qt_gen_w[w]
-            for si in range(w, n_seg, n_workers):
-                s = int(seg_start[si])
-                e = int(seg_end[si])
-                q0 = int(seg_qt_offsets[si])
-                q1 = int(seg_qt_offsets[si + 1])
-                for j in range(q0, q1):
-                    qt = int(seg_qt[j])
-                    vq = float(seg_vq[j])
-                    _update_stamp_qt_only_from_segment(
-                        qt_scores[qt],
-                        qt_gen[qt],
-                        doc_idx,
-                        values,
-                        s,
-                        e,
-                        vq,
-                        generation,
-                    )
+            # A query token must see every segment before reducing maxima; workers own qt rows.
+            for qt in range(w, n_qt, n_workers):
+                dots = {np.int64(-1): np.float32(0)}
+                dots.clear()
+                for si in range(n_seg):
+                    for j in range(seg_qt_offsets[si], seg_qt_offsets[si + 1]):
+                        if seg_qt[j] == qt:
+                            _add_token_segment(dots, doc_idx, token_idx, values,
+                                               seg_start[si], seg_end[si], seg_vq[j], None)
+                for key, dot in dots.items():
+                    _apply_contrib_qt_only(qt_scores_w[w, qt], qt_gen_w[w, qt],
+                                           key >> 32, dot, generation)
 
     @njit(cache=True, fastmath=True)
     def _update_stamp_from_segment(
@@ -317,6 +329,7 @@ if _NUMBA_OK:
         qt_scores: np.ndarray,
         qt_gen: np.ndarray,
         doc_idx: np.ndarray,
+        token_idx: np.ndarray,
         values: np.ndarray,
         doc_to_slot: np.ndarray,
         seg_start: np.ndarray,
@@ -328,26 +341,13 @@ if _NUMBA_OK:
     ) -> None:
         n_qt = int(work_qt_offsets.shape[0]) - 1
         for qt in prange(n_qt):
-            row_s = qt_scores[qt]
-            row_g = qt_gen[qt]
-            wb = int(work_qt_offsets[qt])
-            we = int(work_qt_offsets[qt + 1])
-            for wi in range(wb, we):
-                si = int(work_seg[wi])
-                vq = float(work_vq[wi])
-                s = int(seg_start[si])
-                e = int(seg_end[si])
-                _update_stamp_qt_slot_from_segment(
-                    row_s,
-                    row_g,
-                    doc_idx,
-                    values,
-                    doc_to_slot,
-                    s,
-                    e,
-                    vq,
-                    generation,
-                )
+            keys, dots = _token_dots_for_work(
+                doc_idx, token_idx, values, seg_start, seg_end, work_seg, work_vq,
+                work_qt_offsets[qt], work_qt_offsets[qt + 1], doc_to_slot,
+            )
+            for i in range(len(keys)):
+                _apply_contrib_qt_only(qt_scores[qt], qt_gen[qt],
+                                       keys[i] >> 32, dots[i], generation)
 
     @njit(parallel=True, cache=True, fastmath=True)
     def _sum_qt_stamp_to_pool_total(
@@ -370,6 +370,7 @@ if _NUMBA_OK:
         qt_scores: np.ndarray,
         qt_gen: np.ndarray,
         doc_idx: np.ndarray,
+        token_idx: np.ndarray,
         values: np.ndarray,
         seg_start: np.ndarray,
         seg_end: np.ndarray,
@@ -378,21 +379,15 @@ if _NUMBA_OK:
         work_vq: np.ndarray,
         generation: int,
     ) -> None:
-        """Per-qt max accumulation (parallel-safe); sum rows into ``doc_total`` in Python."""
         n_qt = int(work_qt_offsets.shape[0]) - 1
         for qt in prange(n_qt):
-            row_s = qt_scores[qt]
-            row_g = qt_gen[qt]
-            wb = int(work_qt_offsets[qt])
-            we = int(work_qt_offsets[qt + 1])
-            for wi in range(wb, we):
-                si = int(work_seg[wi])
-                vq = float(work_vq[wi])
-                s = int(seg_start[si])
-                e = int(seg_end[si])
-                _update_stamp_qt_only_from_segment(
-                    row_s, row_g, doc_idx, values, s, e, vq, generation
-                )
+            keys, dots = _token_dots_for_work(
+                doc_idx, token_idx, values, seg_start, seg_end, work_seg, work_vq,
+                work_qt_offsets[qt], work_qt_offsets[qt + 1], None,
+            )
+            for i in range(len(keys)):
+                _apply_contrib_qt_only(qt_scores[qt], qt_gen[qt],
+                                       keys[i] >> 32, dots[i], generation)
 
 _STAMP_STATE: dict[
     tuple[int, int],
@@ -445,9 +440,10 @@ def _get_worker_state(
 
 
 def merge_worker_qt_to_doc_total(
-    qt_scores_w: np.ndarray, doc_total: np.ndarray
+    qt_scores_w: np.ndarray, doc_total: np.ndarray,
+    qt_gen_w: np.ndarray, generation: int,
 ) -> None:
-    merged = np.max(qt_scores_w, axis=0)
+    merged = np.max(np.where(qt_gen_w == generation, qt_scores_w, 0.0), axis=0)
     np.sum(merged, axis=0, dtype=np.float32, out=doc_total)
 
 
@@ -783,6 +779,10 @@ def accumulate_maxsim_from_plan(
     scan = scan_postings if scan_postings is not None else index.compact
     work = build_maxsim_work_from_plan(plan, index, n_qt, scan_postings=scan)
     if work is None:
+        if per_qt is not None:
+            per_qt.fill(0.0)
+        if doc_total is not None:
+            doc_total.fill(0.0)
         return "empty"
     (
         seg_start,
@@ -810,6 +810,10 @@ def accumulate_maxsim_from_plan(
             cand_max=int(cand.max()),
         )
         if filtered is None:
+            if per_qt is not None:
+                per_qt.fill(0.0)
+            if doc_total is not None:
+                doc_total.fill(0.0)
             return "empty"
         work = filtered
         (
@@ -836,6 +840,8 @@ def accumulate_maxsim_from_plan(
             scan.doc_idx,
             scan.values,
             segments,
+            token_idx=scan.token_idx,
+            doc_to_slot=doc_to_slot,
             doc_total=doc_total,
             n_query_tokens=n_qt,
         )
@@ -883,6 +889,7 @@ def accumulate_maxsim_from_plan(
                 qt_scores,
                 qt_gen,
                 compact_doc,
+                scan.token_idx,
                 compact_val,
                 doc_to_slot,
                 cand_sorted,
@@ -899,6 +906,7 @@ def accumulate_maxsim_from_plan(
                 qt_scores,
                 qt_gen,
                 compact_doc,
+                scan.token_idx,
                 compact_val,
                 doc_to_slot,
                 seg_start,
@@ -928,6 +936,7 @@ def accumulate_maxsim_from_plan(
             qt_scores_w,
             qt_gen_w,
             compact_doc,
+            scan.token_idx,
             compact_val,
             seg_start,
             seg_end,
@@ -937,7 +946,7 @@ def accumulate_maxsim_from_plan(
             generation,
             n_workers,
         )
-        merge_worker_qt_to_doc_total(qt_scores_w, doc_total)
+        merge_worker_qt_to_doc_total(qt_scores_w, doc_total, qt_gen_w, generation)
         return f"numba-workers-{n_workers}"
 
     qt_scores, qt_gen, _buf_total, generation = _get_stamp_state(n_qt, n_docs)
@@ -947,6 +956,7 @@ def accumulate_maxsim_from_plan(
         qt_scores,
         qt_gen,
         compact_doc,
+        scan.token_idx,
         compact_val,
         seg_start,
         seg_end,
@@ -991,6 +1001,8 @@ def accumulate_maxsim_fast(
     values: np.ndarray,
     segments: list[tuple[list[tuple[int, float]], int, int]],
     *,
+    token_idx: np.ndarray,
+    doc_to_slot: np.ndarray | None = None,
     prefer_numba: bool = True,
     use_torch_scatter: bool = False,
     doc_total: np.ndarray | None = None,
@@ -1000,6 +1012,10 @@ def accumulate_maxsim_fast(
     """Accumulate MaxSim. Use ``doc_total`` to avoid clearing ``n_qt x n_docs`` each query."""
     del use_torch_scatter, parallel_workers
     if not segments:
+        if per_qt is not None:
+            per_qt.fill(0.0)
+        if doc_total is not None:
+            doc_total.fill(0.0)
         return "empty"
 
     if per_qt is not None:
@@ -1011,7 +1027,7 @@ def accumulate_maxsim_fast(
     seg_end = np.array([e for _, _, e in segments], dtype=np.int64)
     work_qt_offsets, work_seg, work_vq = _pack_work_by_qt(segments, n_qt)
 
-    if prefer_numba and _NUMBA_OK and doc_total is not None:
+    if prefer_numba and _NUMBA_OK and doc_total is not None and doc_to_slot is None:
         n_docs = int(doc_total.shape[0])
         qt_scores, qt_gen, _buf_total, generation = _get_stamp_state(n_qt, n_docs)
         generation = _bump_generation(qt_gen, generation)
@@ -1020,6 +1036,7 @@ def accumulate_maxsim_fast(
             qt_scores,
             qt_gen,
             doc_idx,
+            token_idx,
             values,
             seg_start,
             seg_end,
@@ -1031,19 +1048,13 @@ def accumulate_maxsim_fast(
         _sum_qt_stamp_to_doc_total(qt_scores, qt_gen, doc_total, generation)
         return "numba-stamp"
 
-    from .compact_postings import segment_max_by_doc
+    from .inverted_index import _accumulate_segment_chunk
 
-    assert per_qt is not None
-    for q_entries, s, e in segments:
-        docs = doc_idx[s:e]
-        vals = values[s:e]
-        if docs.size == 0:
-            continue
-        out_docs, max_vals = segment_max_by_doc(docs, vals)
-        for qt, v_q in q_entries:
-            if 0 <= qt < n_qt:
-                scaled = max_vals * np.float32(v_q)
-                per_qt[qt, out_docs] = np.maximum(per_qt[qt, out_docs], scaled)
+    out = per_qt if per_qt is not None else np.zeros((n_qt, len(doc_total)), dtype=np.float32)
+    _accumulate_segment_chunk(segments, doc_idx, values, n_qt, out.shape[1],
+                              token_idx=token_idx, doc_to_slot=doc_to_slot, out=out)
+    if doc_total is not None:
+        np.sum(out, axis=0, dtype=np.float32, out=doc_total)
     return "numpy"
 
 

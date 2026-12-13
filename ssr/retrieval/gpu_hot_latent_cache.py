@@ -21,6 +21,7 @@ class GpuHotLatentCache:
     gpu_row_start: np.ndarray  # int64[n_compact_rows], -1 if cold
     gpu_row_end: np.ndarray
     gpu_doc_idx: torch.Tensor
+    gpu_token_idx: torch.Tensor
     gpu_values: torch.Tensor
     nbytes: int
     n_hot_rows: int
@@ -36,7 +37,7 @@ def build_gpu_hot_latent_cache(
     budget_bytes: int = 8 * 1024**3,
     device: str = "cuda",
 ) -> GpuHotLatentCache | None:
-    """Upload largest latents until ``budget_bytes`` (doc_idx + values)."""
+    """Upload largest latents until ``budget_bytes`` (doc_idx + token_idx + values)."""
     if not torch.cuda.is_available():
         return None
     offsets = compact.offsets
@@ -50,7 +51,7 @@ def build_gpu_hot_latent_cache(
     total = 0
     total_postings = int(sizes.sum())
     for ri in order:
-        nbytes = int(sizes[ri]) * 8
+        nbytes = int(sizes[ri]) * 12
         if nbytes <= 0:
             continue
         if total + nbytes > budget_bytes:
@@ -66,6 +67,7 @@ def build_gpu_hot_latent_cache(
     gpu_row_end = np.full(n_rows, -1, dtype=np.int64)
     doc_parts: list[np.ndarray] = []
     val_parts: list[np.ndarray] = []
+    tok_parts: list[np.ndarray] = []
     pos = 0
     for ri in range(n_rows):
         if not is_hot[ri]:
@@ -76,6 +78,7 @@ def build_gpu_hot_latent_cache(
         gpu_row_end[ri] = pos_e
         doc_parts.append(compact.doc_idx[s:e])
         val_parts.append(compact.values[s:e])
+        tok_parts.append(compact.token_idx[s:e])
         pos = pos_e
 
     doc_cat = np.concatenate(doc_parts)
@@ -84,6 +87,7 @@ def build_gpu_hot_latent_cache(
         "cuda" if device == "cuda" else device
     )
     gpu_doc = torch.from_numpy(doc_cat).to(device=torch_dev, dtype=torch.int32)
+    gpu_tok = torch.from_numpy(np.concatenate(tok_parts).astype(np.int32)).to(device=torch_dev)
     gpu_val = torch.from_numpy(val_cat).to(device=torch_dev, dtype=torch.float32)
     hot_postings = int(sizes[is_hot].sum())
     frac = hot_postings / max(total_postings, 1)
@@ -100,6 +104,7 @@ def build_gpu_hot_latent_cache(
         gpu_row_end=gpu_row_end,
         gpu_doc_idx=gpu_doc,
         gpu_values=gpu_val,
+        gpu_token_idx=gpu_tok,
         nbytes=total,
         n_hot_rows=n_hot,
         hot_posting_fraction=float(frac),

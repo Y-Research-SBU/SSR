@@ -333,6 +333,8 @@ def two_phase_maxsim_via_index(
             min_score=min_score,
             use_vectorized=True,
             per_qt_array=per_qt,
+            doc_to_slot=doc_to_slot,
+            pool_candidate_doc_ids=candidate_doc_ids,
             parallel_workers=index_parallel_workers,
             use_fast_accumulate=True,
             scan_postings=index.compact,

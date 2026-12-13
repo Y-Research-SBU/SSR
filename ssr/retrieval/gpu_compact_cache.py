@@ -25,7 +25,7 @@ def ensure_gpu_compact_postings(
 
     compact = index.compact
     n = int(compact.doc_idx.shape[0])
-    need = n * 8
+    need = n * 12
     if max_bytes is not None and need > int(max_bytes):
         logger.info(
             "Skip full GPU compact cache: need %.2f GiB > budget %.2f GiB",
@@ -54,6 +54,8 @@ def ensure_gpu_compact_postings(
     torch.cuda.synchronize()
     ms = t0.elapsed_time(t1)
     index._gpu_compact_doc_idx = gpu_doc
+    index._gpu_compact_token_idx = torch.from_numpy(
+        compact.token_idx.astype(np.int32)).to(device=torch_dev)
     index._gpu_compact_values = gpu_val
     index._gpu_compact_ready = True
     logger.info(
